@@ -1,13 +1,17 @@
 package io.spiffe.workloadapi;
 
 import io.spiffe.bundle.jwtbundle.JwtBundleSet;
+import io.spiffe.bundle.witbundle.WitBundleSet;
 import io.spiffe.bundle.x509bundle.X509BundleSet;
 import io.spiffe.exception.JwtBundleException;
 import io.spiffe.exception.JwtSvidException;
+import io.spiffe.exception.WitBundleException;
+import io.spiffe.exception.WitSvidException;
 import io.spiffe.exception.X509BundleException;
 import io.spiffe.exception.X509ContextException;
 import io.spiffe.spiffeid.SpiffeId;
 import io.spiffe.svid.jwtsvid.JwtSvid;
+import io.spiffe.svid.witsvid.WitSvidWithKey;
 
 import java.io.Closeable;
 import java.util.List;
@@ -15,7 +19,7 @@ import java.util.List;
 /**
  * Represents a client to interact with the Workload API.
  * <p>
- * Supports one-shot calls and watch updates for X.509 and JWT SVIDs and bundles.
+ * Supports one-shot calls and watch updates for X.509, JWT and WIT SVIDs and bundles.
  */
 public interface WorkloadApiClient extends Closeable {
 
@@ -130,4 +134,81 @@ public interface WorkloadApiClient extends Closeable {
      * @param watcher receives the update for JwtBundles.
      */
     void watchJwtBundles(Watcher<JwtBundleSet> watcher);
+
+    /**
+     * Fetches all the WIT-SVIDs of this workload, each with its private key.
+     * <p>
+     * If several WIT-SVIDs have the same hint, only the first one is returned.
+     * <p>
+     * The default implementation throws {@link UnsupportedOperationException}.
+     *
+     * @return the WIT-SVIDs of this workload, at least one
+     * @throws WitSvidException when there is an error getting or processing the response from the Workload API,
+     *                          or when the Workload API does not support WIT-SVIDs
+     */
+    default List<WitSvidWithKey> fetchWitSvids() throws WitSvidException {
+        throw new UnsupportedOperationException("This client does not support WIT-SVIDs");
+    }
+
+    /**
+     * Fetches the WIT-SVIDs of this workload for one of its SPIFFE IDs, each with its private key.
+     * <p>
+     * If several WIT-SVIDs have the same hint, only the first one is returned.
+     * <p>
+     * The default implementation throws {@link UnsupportedOperationException}.
+     *
+     * @param subject the SPIFFE ID, which must be one that this workload is entitled to
+     * @return the WIT-SVIDs for the SPIFFE ID, at least one
+     * @throws WitSvidException when there is an error getting or processing the response from the Workload API,
+     *                          or when the Workload API does not support WIT-SVIDs
+     */
+    default List<WitSvidWithKey> fetchWitSvids(SpiffeId subject) throws WitSvidException {
+        throw new UnsupportedOperationException("This client does not support WIT-SVIDs");
+    }
+
+    /**
+     * Watches for updates of the WIT-SVIDs of this workload. Each update has all of them, as in
+     * {@link #fetchWitSvids()}.
+     * <p>
+     * A new Stream to the Workload API is opened for each call to this method, so that the client starts getting
+     * updates immediately after the Stream is ready and doesn't have to wait until the Workload API dispatches
+     * the next update based on the SVIDs TTL.
+     * See {@link DefaultWorkloadApiClient} for retry and error callback behavior.
+     * <p>
+     * The default implementation throws {@link UnsupportedOperationException}.
+     *
+     * @param watcher receives the updates for the WIT-SVIDs
+     */
+    default void watchWitSvids(Watcher<List<WitSvidWithKey>> watcher) {
+        throw new UnsupportedOperationException("This client does not support WIT-SVIDs");
+    }
+
+    /**
+     * Fetches the WIT bundles for WIT-SVID validation, keyed by trust domain.
+     * <p>
+     * The default implementation throws {@link UnsupportedOperationException}.
+     *
+     * @return an instance of a {@link WitBundleSet}
+     * @throws WitBundleException when there is an error getting or processing the response from the Workload API,
+     *                            or when the Workload API does not support WIT-SVIDs
+     */
+    default WitBundleSet fetchWitBundles() throws WitBundleException {
+        throw new UnsupportedOperationException("This client does not support WIT bundles");
+    }
+
+    /**
+     * Watches for WIT bundles updates.
+     * <p>
+     * A new Stream to the Workload API is opened for each call to this method, so that the client starts getting
+     * updates immediately after the Stream is ready and doesn't have to wait until the Workload API dispatches
+     * the next update.
+     * See {@link DefaultWorkloadApiClient} for retry and error callback behavior.
+     * <p>
+     * The default implementation throws {@link UnsupportedOperationException}.
+     *
+     * @param watcher receives the updates for the WIT bundles
+     */
+    default void watchWitBundles(Watcher<WitBundleSet> watcher) {
+        throw new UnsupportedOperationException("This client does not support WIT bundles");
+    }
 }

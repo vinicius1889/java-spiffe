@@ -4,14 +4,18 @@ import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.stub.StreamObserver;
 import io.spiffe.bundle.jwtbundle.JwtBundleSet;
+import io.spiffe.bundle.witbundle.WitBundleSet;
 import io.spiffe.bundle.x509bundle.X509BundleSet;
 import io.spiffe.exception.JwtBundleException;
 import io.spiffe.exception.JwtSvidException;
 import io.spiffe.exception.SocketEndpointAddressException;
+import io.spiffe.exception.WitBundleException;
+import io.spiffe.exception.WitSvidException;
 import io.spiffe.exception.X509BundleException;
 import io.spiffe.exception.X509ContextException;
 import io.spiffe.spiffeid.SpiffeId;
 import io.spiffe.svid.jwtsvid.JwtSvid;
+import io.spiffe.svid.witsvid.WitSvidWithKey;
 import io.spiffe.workloadapi.grpc.SpiffeWorkloadAPIGrpc;
 import io.spiffe.workloadapi.grpc.SpiffeWorkloadAPIGrpc.SpiffeWorkloadAPIBlockingStub;
 import io.spiffe.workloadapi.grpc.SpiffeWorkloadAPIGrpc.SpiffeWorkloadAPIStub;
@@ -33,6 +37,8 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import static io.spiffe.workloadapi.StreamObservers.getJwtBundleStreamObserver;
+import static io.spiffe.workloadapi.StreamObservers.getWitBundlesStreamObserver;
+import static io.spiffe.workloadapi.StreamObservers.getWitSvidsStreamObserver;
 import static io.spiffe.workloadapi.StreamObservers.getX509BundlesStreamObserver;
 import static io.spiffe.workloadapi.StreamObservers.getX509ContextStreamObserver;
 import static org.apache.commons.lang3.StringUtils.EMPTY;
@@ -40,7 +46,7 @@ import static org.apache.commons.lang3.StringUtils.EMPTY;
 /**
  * Represents a client to interact with the Workload API.
  * <p>
- * Supports one-shot calls and watch updates for X.509 and JWT SVIDs and bundles.
+ * Supports one-shot calls and watch updates for X.509, JWT and WIT SVIDs and bundles.
  * <p>
  * The watch methods retry eligible errors with exponential backoff. A stream that the server completes
  * without an error is retried the same way, and a terminal error for it has an {@code EOFException} cause.
@@ -391,6 +397,83 @@ public final class DefaultWorkloadApiClient implements WorkloadApiClient {
     }
 
     /**
+     * {@inheritDoc}
+     */
+    @Override
+    public List<WitSvidWithKey> fetchWitSvids() throws WitSvidException {
+        return callFetchWitSvids(Workload.WITSVIDRequest.getDefaultInstance());
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public List<WitSvidWithKey> fetchWitSvids(SpiffeId subject) throws WitSvidException {
+        Objects.requireNonNull(subject, "subject must not be null");
+
+        return callFetchWitSvids(Workload.WITSVIDRequest.newBuilder().setSpiffeId(subject.toString()).build());
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void watchWitSvids(Watcher<List<WitSvidWithKey>> watcher) {
+        Objects.requireNonNull(watcher, "watcher must not be null");
+
+        synchronized (this) {
+            assertOpen();
+
+            final RetryHandler retryHandler = new RetryHandler(exponentialBackoffPolicy, retryExecutor);
+
+            this.retryHandlers.add(retryHandler);
+            final Context.CancellableContext cancellableContext = Context.current().withCancellation();
+
+            final StreamObserver<Workload.WITSVIDResponse> streamObserver =
+                    getWitSvidsStreamObserver(watcher, retryHandler, cancellableContext, workloadApiAsyncStub);
+
+            cancellableContext.run(() ->
+                    workloadApiAsyncStub.fetchWITSVID(Workload.WITSVIDRequest.getDefaultInstance(), streamObserver));
+            this.cancellableContexts.add(cancellableContext);
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public WitBundleSet fetchWitBundles() throws WitBundleException {
+        try (final Context.CancellableContext cancellableContext = Context.current().withCancellation()) {
+            return cancellableContext.call(this::callFetchWitBundles);
+        } catch (Exception e) {
+            throw new WitBundleException("Error fetching WIT bundles", e);
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void watchWitBundles(Watcher<WitBundleSet> watcher) {
+        Objects.requireNonNull(watcher, "watcher must not be null");
+
+        synchronized (this) {
+            assertOpen();
+
+            final RetryHandler retryHandler = new RetryHandler(exponentialBackoffPolicy, retryExecutor);
+
+            this.retryHandlers.add(retryHandler);
+            final Context.CancellableContext cancellableContext = Context.current().withCancellation();
+
+            final StreamObserver<Workload.WITBundlesResponse> streamObserver =
+                    getWitBundlesStreamObserver(watcher, retryHandler, cancellableContext, workloadApiAsyncStub);
+
+            cancellableContext.run(() -> workloadApiAsyncStub.fetchWITBundles(newWitBundlesRequest(), streamObserver));
+            this.cancellableContexts.add(cancellableContext);
+        }
+    }
+
+    /**
      * Closes this client: cancels its watches and pending retries, shuts down the channel to the Workload API and
      * then the executors, including executors supplied in the {@link ClientOptions}.
      * <p>
@@ -578,6 +661,21 @@ public final class DefaultWorkloadApiClient implements WorkloadApiClient {
         return GrpcConversionUtils.toJwtBundleSet(bundlesResponse);
     }
 
+    private List<WitSvidWithKey> callFetchWitSvids(final Workload.WITSVIDRequest request) throws WitSvidException {
+        try (final Context.CancellableContext cancellableContext = Context.current().withCancellation()) {
+            return cancellableContext.call(() ->
+                    GrpcConversionUtils.toWitSvidList(workloadApiBlockingStub.fetchWITSVID(request)));
+        } catch (Exception e) {
+            throw new WitSvidException("Error fetching WIT-SVIDs", e);
+        }
+    }
+
+    private WitBundleSet callFetchWitBundles() throws WitBundleException {
+        final Iterator<Workload.WITBundlesResponse> bundlesResponse =
+                workloadApiBlockingStub.fetchWITBundles(newWitBundlesRequest());
+        return GrpcConversionUtils.toWitBundleSet(bundlesResponse);
+    }
+
     private Set<String> createAudienceSet(final String audience, final String[] extraAudience) {
         Set<String> audParam = new HashSet<>();
         audParam.add(audience);
@@ -595,6 +693,10 @@ public final class DefaultWorkloadApiClient implements WorkloadApiClient {
 
     private Workload.JWTBundlesRequest newJwtBundlesRequest() {
         return Workload.JWTBundlesRequest.newBuilder().build();
+    }
+
+    private Workload.WITBundlesRequest newWitBundlesRequest() {
+        return Workload.WITBundlesRequest.newBuilder().build();
     }
 
     private Workload.ValidateJWTSVIDRequest createJwtSvidRequest(final String token, final String audience) {

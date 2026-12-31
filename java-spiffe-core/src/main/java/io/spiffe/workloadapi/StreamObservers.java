@@ -4,16 +4,21 @@ import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.spiffe.bundle.jwtbundle.JwtBundleSet;
+import io.spiffe.bundle.witbundle.WitBundleSet;
 import io.spiffe.bundle.x509bundle.X509BundleSet;
 import io.spiffe.exception.JwtBundleException;
+import io.spiffe.exception.WitBundleException;
+import io.spiffe.exception.WitSvidException;
 import io.spiffe.exception.X509BundleException;
 import io.spiffe.exception.X509ContextException;
+import io.spiffe.svid.witsvid.WitSvidWithKey;
 import io.spiffe.workloadapi.grpc.SpiffeWorkloadAPIGrpc;
 import io.spiffe.workloadapi.grpc.Workload;
 import io.spiffe.workloadapi.retry.RetryHandler;
 
 import java.io.EOFException;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -244,6 +249,146 @@ final class StreamObservers {
         };
     }
 
+    static StreamObserver<Workload.WITBundlesResponse> getWitBundlesStreamObserver(
+            final Watcher<WitBundleSet> watcher,
+            final RetryHandler retryHandler,
+            final Context.CancellableContext cancellableContext,
+            final SpiffeWorkloadAPIGrpc.SpiffeWorkloadAPIStub workloadApiAsyncStub) {
+
+        return new StreamObserver<Workload.WITBundlesResponse>() {
+            private boolean updateDelivered;
+            private boolean permissionDeniedReported;
+
+            @Override
+            public void onNext(final Workload.WITBundlesResponse value) {
+                // Any exception from conversion rejects the update. The watcher is called outside the try block, so an
+                // exception that it throws still ends the watch.
+                final WitBundleSet witBundleSet;
+                try {
+                    witBundleSet = GrpcConversionUtils.toWitBundleSet(value);
+                } catch (WitBundleException | RuntimeException e) {
+                    watcher.onError(new WitBundleException("Error processing WIT bundles update", e));
+                    return;
+                }
+                watcher.onUpdate(witBundleSet);
+                updateDelivered = true;
+                permissionDeniedReported = false;
+                retryHandler.reset();
+            }
+
+            @Override
+            public void onError(final Throwable t) {
+                if (!cancellableContext.isCancelled()) {
+                    log.log(Level.SEVERE, "WIT bundles observer error", t);
+                }
+                handleWatchWitBundlesError(t);
+            }
+
+            private void handleWatchWitBundlesError(final Throwable t) {
+                if (isErrorNotRetryable(t, cancellableContext)) {
+                    watcher.onError(new WitBundleException("Cancelling WIT bundles watch", t));
+                } else {
+                    if (updateDelivered && !permissionDeniedReported
+                            && Status.fromThrowable(t).getCode() == Status.Code.PERMISSION_DENIED) {
+                        permissionDeniedReported = true;
+                        watcher.onError(new WitBundleException("Permission denied for WIT bundles watch", t));
+                    }
+                    handleWitBundlesRetry(t);
+                }
+            }
+
+            private void handleWitBundlesRetry(Throwable t) {
+                if (retryHandler.shouldRetry()) {
+                    log.log(Level.FINE, "Retrying connecting to Workload API to register WIT bundles watcher");
+                    boolean retryScheduled = retryHandler.tryScheduleRetry(() ->
+                            cancellableContext.run(
+                                    () -> workloadApiAsyncStub.fetchWITBundles(newWitBundlesRequest(),
+                                            this)));
+                    if (retryScheduled) {
+                        return;
+                    }
+                }
+                watcher.onError(new WitBundleException("Cancelling WIT bundles watch", t));
+            }
+
+            @Override
+            public void onCompleted() {
+                log.info(STREAM_IS_COMPLETED);
+                handleWitBundlesRetry(streamCompletedByServer());
+            }
+        };
+    }
+
+    static StreamObserver<Workload.WITSVIDResponse> getWitSvidsStreamObserver(
+            final Watcher<List<WitSvidWithKey>> watcher,
+            final RetryHandler retryHandler,
+            final Context.CancellableContext cancellableContext,
+            final SpiffeWorkloadAPIGrpc.SpiffeWorkloadAPIStub workloadApiAsyncStub) {
+
+        return new StreamObserver<Workload.WITSVIDResponse>() {
+            private boolean updateDelivered;
+            private boolean permissionDeniedReported;
+
+            @Override
+            public void onNext(final Workload.WITSVIDResponse value) {
+                // Any exception from conversion rejects the update. The watcher is called outside the try block, so an
+                // exception that it throws still ends the watch.
+                final List<WitSvidWithKey> witSvids;
+                try {
+                    witSvids = GrpcConversionUtils.toWitSvidList(value);
+                } catch (WitSvidException | RuntimeException e) {
+                    watcher.onError(new WitSvidException("Error processing WIT-SVIDs update", e));
+                    return;
+                }
+                watcher.onUpdate(witSvids);
+                updateDelivered = true;
+                permissionDeniedReported = false;
+                retryHandler.reset();
+            }
+
+            @Override
+            public void onError(final Throwable t) {
+                if (!cancellableContext.isCancelled()) {
+                    log.log(Level.SEVERE, "WIT-SVIDs observer error", t);
+                }
+                handleWatchWitSvidsError(t);
+            }
+
+            private void handleWatchWitSvidsError(final Throwable t) {
+                if (isErrorNotRetryable(t, cancellableContext)) {
+                    watcher.onError(new WitSvidException("Cancelling WIT-SVIDs watch", t));
+                } else {
+                    if (updateDelivered && !permissionDeniedReported
+                            && Status.fromThrowable(t).getCode() == Status.Code.PERMISSION_DENIED) {
+                        permissionDeniedReported = true;
+                        watcher.onError(new WitSvidException("Permission denied for WIT-SVIDs watch", t));
+                    }
+                    handleWitSvidsRetry(t);
+                }
+            }
+
+            private void handleWitSvidsRetry(Throwable t) {
+                if (retryHandler.shouldRetry()) {
+                    log.log(Level.FINE, "Retrying connecting to Workload API to register WIT-SVIDs watcher");
+                    boolean retryScheduled = retryHandler.tryScheduleRetry(() ->
+                            cancellableContext.run(
+                                    () -> workloadApiAsyncStub.fetchWITSVID(
+                                            Workload.WITSVIDRequest.getDefaultInstance(), this)));
+                    if (retryScheduled) {
+                        return;
+                    }
+                }
+                watcher.onError(new WitSvidException("Cancelling WIT-SVIDs watch", t));
+            }
+
+            @Override
+            public void onCompleted() {
+                log.info(STREAM_IS_COMPLETED);
+                handleWitSvidsRetry(streamCompletedByServer());
+            }
+        };
+    }
+
     // The SPIFFE Workload API says that a client should establish a new
     // connection when the server terminates one, so a watch whose stream the
     // server completes reconnects as it does after a retryable error. This
@@ -273,5 +418,9 @@ final class StreamObservers {
 
     private static Workload.JWTBundlesRequest newJwtBundlesRequest() {
         return Workload.JWTBundlesRequest.newBuilder().build();
+    }
+
+    private static Workload.WITBundlesRequest newWitBundlesRequest() {
+        return Workload.WITBundlesRequest.newBuilder().build();
     }
 }

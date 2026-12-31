@@ -3,19 +3,26 @@ package io.spiffe.workloadapi;
 import com.google.protobuf.ByteString;
 import io.spiffe.bundle.jwtbundle.JwtBundle;
 import io.spiffe.bundle.jwtbundle.JwtBundleSet;
+import io.spiffe.bundle.witbundle.WitBundle;
+import io.spiffe.bundle.witbundle.WitBundleSet;
 import io.spiffe.bundle.x509bundle.X509Bundle;
 import io.spiffe.bundle.x509bundle.X509BundleSet;
 import io.spiffe.exception.JwtBundleException;
 import io.spiffe.exception.InvalidSpiffeIdException;
+import io.spiffe.exception.WitBundleException;
+import io.spiffe.exception.WitSvidException;
 import io.spiffe.exception.X509BundleException;
 import io.spiffe.exception.X509ContextException;
 import io.spiffe.exception.X509SvidException;
 import io.spiffe.spiffeid.SpiffeId;
 import io.spiffe.spiffeid.TrustDomain;
+import io.spiffe.svid.witsvid.WitSvidWithKey;
 import io.spiffe.svid.x509svid.X509Svid;
 import io.spiffe.workloadapi.grpc.Workload;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -93,6 +100,66 @@ final class GrpcConversionUtils {
             jwtBundles.add(jwtBundle);
         }
         return JwtBundleSet.of(jwtBundles);
+    }
+
+    static WitBundleSet toWitBundleSet(final Iterator<Workload.WITBundlesResponse> bundlesResponseIterator)
+            throws WitBundleException {
+        if (!bundlesResponseIterator.hasNext()) {
+            throw new WitBundleException("WIT Bundle response from the Workload API is empty");
+        }
+
+        return toWitBundleSet(bundlesResponseIterator.next());
+    }
+
+    static WitBundleSet toWitBundleSet(final Workload.WITBundlesResponse bundlesResponse) throws WitBundleException {
+        if (bundlesResponse.getBundlesCount() == 0) {
+            throw new WitBundleException("WIT Bundle response from the Workload API is empty");
+        }
+
+        final List<WitBundle> witBundles = new ArrayList<>();
+        for (Map.Entry<String, String> entry : bundlesResponse.getBundlesMap().entrySet()) {
+            witBundles.add(createWitBundle(entry));
+        }
+        return WitBundleSet.of(witBundles);
+    }
+
+    static List<WitSvidWithKey> toWitSvidList(final Iterator<Workload.WITSVIDResponse> responseIterator)
+            throws WitSvidException {
+        if (!responseIterator.hasNext()) {
+            throw new WitSvidException("WIT-SVID response from the Workload API is empty");
+        }
+
+        return toWitSvidList(responseIterator.next());
+    }
+
+    static List<WitSvidWithKey> toWitSvidList(final Workload.WITSVIDResponse response) throws WitSvidException {
+        if (response.getSvidsCount() == 0) {
+            throw new WitSvidException("WIT-SVID response from the Workload API is empty");
+        }
+
+        final List<WitSvidWithKey> svids = new ArrayList<>();
+        final Set<String> seenHints = new HashSet<>();
+        for (Workload.WITSVID svid : response.getSvidsList()) {
+            // Only the first WIT-SVID with a given hint is used. Those without a hint are all kept.
+            if (!svid.getHint().isEmpty() && !seenHints.add(svid.getHint())) {
+                continue;
+            }
+            svids.add(toWitSvidWithKey(svid));
+        }
+        return Collections.unmodifiableList(svids);
+    }
+
+    static WitSvidWithKey toWitSvidWithKey(final Workload.WITSVID response) throws WitSvidException {
+        final WitSvidWithKey svid =
+                WitSvidWithKey.parseInsecure(response.getWitSvid(), response.getWitSvidKey(), response.getHint());
+
+        final String spiffeId = svid.getWitSvid().getSpiffeId().toString();
+        if (!spiffeId.equals(response.getSpiffeId())) {
+            throw new WitSvidException(String.format(
+                    "SPIFFE ID in WITSVIDResponse (%s) does not match SPIFFE ID in the WIT-SVID (%s)",
+                    response.getSpiffeId(), spiffeId));
+        }
+        return svid;
     }
 
     static X509Bundle parseX509Bundle(TrustDomain trustDomain, byte[] bundleBytes) throws X509ContextException {
@@ -190,6 +257,17 @@ final class GrpcConversionUtils {
         }
         byte[] bundleBytes = entry.getValue().toByteArray();
         return JwtBundle.parse(trustDomain, bundleBytes);
+    }
+
+    private static WitBundle createWitBundle(Map.Entry<String, String> entry) throws WitBundleException {
+        final TrustDomain trustDomain;
+        try {
+            trustDomain = TrustDomain.parse(entry.getKey());
+        } catch (InvalidSpiffeIdException | IllegalArgumentException e) {
+            throw new WitBundleException("WIT bundle trust domain could not be processed", e);
+        }
+        final byte[] bundleBytes = entry.getValue().getBytes(StandardCharsets.UTF_8);
+        return WitBundle.parseWorkloadApiBundle(trustDomain, bundleBytes);
     }
 
     private static X509Bundle createX509Bundle(Map.Entry<String, ByteString> bundleEntry) throws X509BundleException {
