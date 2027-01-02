@@ -2,10 +2,12 @@ package io.spiffe.svid.witsvid;
 
 import com.nimbusds.jose.Algorithm;
 import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.JWSVerifier;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jose.crypto.RSASSAVerifier;
+import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.RSAKey;
@@ -31,6 +33,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Represents a SPIFFE WIT-SVID: a signed token that binds a SPIFFE ID to a public key of the workload.
@@ -48,13 +51,16 @@ public final class WitSvid {
     private final SpiffeId spiffeId;
     private final Instant expiry;
     private final PublicKey publicKey;
+    private final JWSAlgorithm publicKeyAlgorithm;
     private final Map<String, Object> claims;
     private final String token;
 
-    private WitSvid(SpiffeId spiffeId, Instant expiry, PublicKey publicKey, Map<String, Object> claims, String token) {
+    private WitSvid(SpiffeId spiffeId, Instant expiry, PublicKey publicKey, JWSAlgorithm publicKeyAlgorithm,
+                    Map<String, Object> claims, String token) {
         this.spiffeId = spiffeId;
         this.expiry = expiry;
         this.publicKey = publicKey;
+        this.publicKeyAlgorithm = publicKeyAlgorithm;
         this.claims = claims;
         this.token = token;
     }
@@ -148,6 +154,11 @@ public final class WitSvid {
         return token;
     }
 
+    // The 'alg' of the key in the 'cnf' claim. The proof that comes with the token must be signed with it.
+    JWSAlgorithm getPublicKeyAlgorithm() {
+        return publicKeyAlgorithm;
+    }
+
     private static SignedJWT parseToken(final String token) throws WitSvidException {
         try {
             return SignedJWT.parse(token);
@@ -164,11 +175,14 @@ public final class WitSvid {
             throw new WitSvidException("Token must not have an audience claim");
         }
         final SpiffeId spiffeId = parseSubject(claimsSet.getSubject());
-        final PublicKey publicKey = parseConfirmationKey(claimsSet.getClaim("cnf"));
+        final JWK confirmationKey = parseConfirmationKey(claimsSet.getClaim("cnf"));
+        final PublicKey publicKey = toPublicKey(confirmationKey);
+        final JWSAlgorithm publicKeyAlgorithm = parseKeyAlgorithm(confirmationKey);
         final Instant expiry = parseExpiration(claimsSet.getExpirationTime());
         validateNotBefore(claimsSet.getNotBeforeTime());
 
-        return new WitSvid(spiffeId, expiry, publicKey, claimsSet.getClaims(), signedJwt.serialize());
+        return new WitSvid(
+                spiffeId, expiry, publicKey, publicKeyAlgorithm, claimsSet.getClaims(), signedJwt.serialize());
     }
 
     private static void validateHeader(final JWSHeader header) throws WitSvidException {
@@ -218,7 +232,7 @@ public final class WitSvid {
         }
     }
 
-    private static PublicKey parseConfirmationKey(final Object cnf) throws WitSvidException {
+    private static JWK parseConfirmationKey(final Object cnf) throws WitSvidException {
         final Object jwkObject = cnf instanceof Map ? ((Map<?, ?>) cnf).get("jwk") : null;
         if (!(jwkObject instanceof Map)) {
             throw new WitSvidException("Token missing 'cnf' claim with a 'jwk' object");
@@ -237,7 +251,24 @@ public final class WitSvid {
         if (!isSupportedAlgorithm(jwk.getAlgorithm())) {
             throw new WitSvidException("'cnf.jwk' has a missing or unsupported 'alg': " + jwk.getAlgorithm());
         }
-        return toPublicKey(jwk);
+        return jwk;
+    }
+
+    private static JWSAlgorithm parseKeyAlgorithm(final JWK jwk) throws WitSvidException {
+        final JWSAlgorithm algorithm = JWSAlgorithm.parse(jwk.getAlgorithm().getName());
+        if (!isAlgorithmValidForConfirmationKey(algorithm, jwk)) {
+            throw new WitSvidException("'cnf.jwk' has an 'alg' that does not match its key: " + algorithm);
+        }
+        return algorithm;
+    }
+
+    // Each ECDSA algorithm works with a single curve. Every RSA algorithm works with any RSA key.
+    private static boolean isAlgorithmValidForConfirmationKey(final JWSAlgorithm algorithm, final JWK jwk) {
+        if (jwk instanceof ECKey) {
+            final Set<Curve> curves = Curve.forJWSAlgorithm(algorithm);
+            return curves != null && curves.contains(jwk.toECKey().getCurve());
+        }
+        return JWSAlgorithm.Family.RSA.contains(algorithm);
     }
 
     private static PublicKey toPublicKey(final JWK jwk) throws WitSvidException {
@@ -289,13 +320,13 @@ public final class WitSvid {
     }
 
     // The verifier rejects a token whose 'alg' does not match the type of the key.
-    private static JWSVerifier newVerifier(final PublicKey witAuthority) throws JOSEException {
-        if (witAuthority instanceof ECPublicKey) {
-            return new ECDSAVerifier((ECPublicKey) witAuthority);
+    static JWSVerifier newVerifier(final PublicKey publicKey) throws JOSEException {
+        if (publicKey instanceof ECPublicKey) {
+            return new ECDSAVerifier((ECPublicKey) publicKey);
         }
-        if (witAuthority instanceof RSAPublicKey) {
-            return new RSASSAVerifier((RSAPublicKey) witAuthority);
+        if (publicKey instanceof RSAPublicKey) {
+            return new RSASSAVerifier((RSAPublicKey) publicKey);
         }
-        throw new JOSEException("Unsupported authority key type: " + witAuthority.getAlgorithm());
+        throw new JOSEException("Unsupported key type: " + publicKey.getAlgorithm());
     }
 }

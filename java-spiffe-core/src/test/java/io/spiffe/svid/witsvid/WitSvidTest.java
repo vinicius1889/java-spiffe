@@ -74,12 +74,32 @@ class WitSvidTest {
         assertEquals(token, svid.getToken());
     }
 
-    @Test
-    void acceptsAnRsaWorkloadKey() throws Exception {
-        Map<String, Object> jwk = new RSAKey.Builder((RSAPublicKey) RSA.getPublic())
-                .algorithm(JWSAlgorithm.PS256).build().toJSONObject();
+    @ParameterizedTest
+    @ValueSource(strings = {"ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512"})
+    void acceptsAWorkloadKeyOfEachSupportedAlgorithm(String name) throws Exception {
+        JWSAlgorithm algorithm = JWSAlgorithm.parse(name);
+        PublicKey workloadKey = keyPairFor(algorithm).getPublic();
 
-        assertEquals(RSA.getPublic(), WitSvid.parseInsecure(token(withJwk(jwk))).getPublicKey());
+        WitSvid svid = WitSvid.parseInsecure(token(withJwk(jwk(workloadKey, name))));
+
+        assertEquals(workloadKey, svid.getPublicKey());
+        assertEquals(algorithm, svid.getPublicKeyAlgorithm());
+    }
+
+    static Stream<Arguments> algorithmsOfOtherKeys() {
+        return Stream.of(
+                Arguments.of(P256, "ES384"),
+                Arguments.of(P256, "RS256"),
+                Arguments.of(P384, "ES256"),
+                Arguments.of(P521, "PS512"),
+                Arguments.of(RSA, "ES256"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("algorithmsOfOtherKeys")
+    void rejectsAWorkloadKeyWithTheAlgorithmOfAnotherKey(KeyPair workloadKey, String algorithm) {
+        assertRejected(token(withJwk(jwk(workloadKey.getPublic(), algorithm))),
+                "'cnf.jwk' has an 'alg' that does not match its key: " + algorithm);
     }
 
     @Test
@@ -294,6 +314,16 @@ class WitSvidTest {
 
     private static Map<String, Object> withJwk(Map<String, Object> jwk) {
         return with("cnf", Collections.singletonMap("jwk", jwk));
+    }
+
+    private static Map<String, Object> jwk(PublicKey key, String algorithm) {
+        JWSAlgorithm alg = JWSAlgorithm.parse(algorithm);
+        if (key instanceof RSAPublicKey) {
+            return new RSAKey.Builder((RSAPublicKey) key).algorithm(alg).build().toJSONObject();
+        }
+        ECPublicKey ecKey = (ECPublicKey) key;
+        return new ECKey.Builder(Curve.forECParameterSpec(ecKey.getParams()), ecKey)
+                .algorithm(alg).build().toJSONObject();
     }
 
     // The public key of the workload with one member changed, or removed if the value is null.
