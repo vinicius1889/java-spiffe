@@ -31,6 +31,10 @@ trap cleanup EXIT
 # Install and run a SPIRE server
 curl -s -N -L https://github.com/spiffe/spire/releases/download/v${spire_version}/spire-${spire_version}-linux-${spire_arch}-musl.tar.gz | tar xz
 pushd "${spire_folder}"
+
+# WIT-SVIDs are experimental in SPIRE, and have to be enabled in both the server and the agent
+sed -i '/^ *trust_domain = /a \    experimental { enable_wit_svids = true }' conf/server/server.conf conf/agent/agent.conf
+
 mkdir -p /tmp/spire-server
 bin/spire-server run -config conf/server/server.conf > "${spire_server_log_file}" 2>&1 &
 
