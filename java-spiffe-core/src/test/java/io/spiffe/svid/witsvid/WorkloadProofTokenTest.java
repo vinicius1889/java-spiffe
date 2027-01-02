@@ -45,6 +45,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -52,6 +53,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class WorkloadProofTokenTest {
 
@@ -307,10 +313,10 @@ class WorkloadProofTokenTest {
         Instant expiry = now.plus(Duration.ofMinutes(5));
         String proof = WorkloadProofToken.create(svid, AUDIENCE, Duration.ofMinutes(5), clockAt(now));
 
-        WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle(), clockAt(expiry.plusSeconds(10)));
+        verifyAt(expiry.plusSeconds(10), wit, proof);
         assertRejectedAt(expiry.plusSeconds(11), wit, proof, "Proof has expired");
 
-        WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle(), clockAt(now.minusSeconds(10)));
+        verifyAt(now.minusSeconds(10), wit, proof);
         assertRejectedAt(now.minusSeconds(11), wit, proof, "Proof expires too far in the future");
     }
 
@@ -337,6 +343,61 @@ class WorkloadProofTokenTest {
     }
 
     @Test
+    void rejectsARepeatedProofOnlyWithACache() throws Exception {
+        WitSvidWithKey svid = witSvid("ES256");
+        String wit = svid.getWitSvid().getToken();
+        String proof = WorkloadProofToken.create(svid, AUDIENCE);
+        String otherProof = WorkloadProofToken.create(svid, AUDIENCE);
+        ProofReplayCache cache = newReplayCache();
+
+        WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle());
+        WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle());
+
+        WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle(), cache);
+        WitSvidException e = assertThrows(WitSvidException.class,
+                () -> WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle(), cache));
+        assertEquals("Proof was already used", e.getMessage());
+        WorkloadProofToken.verify(wit, otherProof, AUDIENCE, bundle(), cache);
+    }
+
+    @Test
+    void recordsTheProofForAsLongAsItIsAccepted() throws Exception {
+        String wit = witSvid("ES256").getWitSvid().getToken();
+        Map<String, Object> claims = proofClaims(wit);
+        ProofReplayCache cache = mock(ProofReplayCache.class);
+        when(cache.addIfNew(any(), any(), any())).thenReturn(true);
+
+        WorkloadProofToken.verify(wit, proof(claims), AUDIENCE, bundle(), cache);
+
+        verify(cache).addIfNew(SpiffeId.parse("spiffe://example.org/myservice"), "id",
+                Instant.ofEpochSecond((long) claims.get("exp") + 10));
+    }
+
+    @Test
+    void doesNotRecordAnInvalidProof() throws Exception {
+        WitSvidWithKey svid = witSvid("ES256");
+        String proof = WorkloadProofToken.create(svid, "https://other.example.org/pay");
+        ProofReplayCache cache = mock(ProofReplayCache.class);
+
+        assertThrows(WitSvidException.class, () -> WorkloadProofToken.verify(
+                svid.getWitSvid().getToken(), proof, AUDIENCE, bundle(), cache));
+
+        verifyNoInteractions(cache);
+    }
+
+    @Test
+    void doesNotAcceptAProofIfTheCacheFails() throws Exception {
+        WitSvidWithKey svid = witSvid("ES256");
+        String proof = WorkloadProofToken.create(svid, AUDIENCE);
+        ProofReplayCache cache = (sender, proofId, expiry) -> {
+            throw new IllegalStateException("storage is down");
+        };
+
+        assertThrows(IllegalStateException.class, () -> WorkloadProofToken.verify(
+                svid.getWitSvid().getToken(), proof, AUDIENCE, bundle(), cache));
+    }
+
+    @Test
     void verifyRejectsMissingArguments() throws Exception {
         WitSvidWithKey svid = witSvid("ES256");
         String wit = svid.getWitSvid().getToken();
@@ -346,6 +407,8 @@ class WorkloadProofTokenTest {
         assertThrows(NullPointerException.class, () -> WorkloadProofToken.verify(wit, null, AUDIENCE, bundle()));
         assertThrows(NullPointerException.class, () -> WorkloadProofToken.verify(wit, proof, null, bundle()));
         assertThrows(NullPointerException.class, () -> WorkloadProofToken.verify(wit, proof, AUDIENCE, null));
+        assertThrows(NullPointerException.class,
+                () -> WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle(), null));
         assertThrows(IllegalArgumentException.class, () -> WorkloadProofToken.verify(wit, proof, " ", bundle()));
     }
 
@@ -355,8 +418,18 @@ class WorkloadProofTokenTest {
 
     private static void assertRejectedAt(Instant now, String wit, String proof, String message) {
         WitSvidException e = assertThrows(WitSvidException.class,
-                () -> WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle(), clockAt(now)));
+                () -> verifyAt(now, wit, proof));
         assertEquals(message, e.getMessage());
+    }
+
+    private static WitSvid verifyAt(Instant now, String wit, String proof) throws Exception {
+        return WorkloadProofToken.verify(wit, proof, AUDIENCE, bundle(), newReplayCache(), clockAt(now));
+    }
+
+    // Enough for a test, but not for an application: it never removes the expired proofs.
+    private static ProofReplayCache newReplayCache() {
+        Set<String> used = new HashSet<>();
+        return (sender, proofId, expiry) -> used.add(sender + " " + proofId);
     }
 
     private static WitBundle bundle() throws Exception {

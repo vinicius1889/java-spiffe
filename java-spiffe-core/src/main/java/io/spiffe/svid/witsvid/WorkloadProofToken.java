@@ -54,6 +54,8 @@ public final class WorkloadProofToken {
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    private static final ProofReplayCache ACCEPT_REPEATED_PROOFS = (sender, proofId, expiry) -> true;
+
     private WorkloadProofToken() {
     }
 
@@ -127,7 +129,9 @@ public final class WorkloadProofToken {
      * The audience must be equal to the one in the proof. Take its host from the configuration of this workload, never
      * from the request, because the sender controls the 'Host' header.
      * <p>
-     * This does not detect a proof that is sent twice, and does not decide what the sender is allowed to do.
+     * This does not detect a proof that is sent twice: for that, use
+     * {@link #verify(String, String, String, BundleSource, ProofReplayCache)}. It does not decide what the sender is
+     * allowed to do either.
      *
      * @param witToken        the WIT-SVID received with the request, in JWS compact serialization
      * @param proofToken      the proof received with the request, in JWS compact serialization
@@ -142,14 +146,38 @@ public final class WorkloadProofToken {
     public static WitSvid verify(
             String witToken, String proofToken, String audience, BundleSource<WitBundle> witBundleSource)
             throws WitSvidException, BundleNotFoundException, AuthorityNotFoundException {
-        return verify(witToken, proofToken, audience, witBundleSource, Clock.systemUTC());
+        return verify(witToken, proofToken, audience, witBundleSource, ACCEPT_REPEATED_PROOFS);
+    }
+
+    /**
+     * Authenticates the sender of a request, like {@link #verify(String, String, String, BundleSource)}, and rejects a
+     * proof that was already used.
+     * <p>
+     * An exception thrown by the cache is not caught, and the proof must not be accepted.
+     *
+     * @param witToken        the WIT-SVID received with the request, in JWS compact serialization
+     * @param proofToken      the proof received with the request, in JWS compact serialization
+     * @param audience        the audience that identifies this receiver: normally the URI of the request, without query
+     *                        or fragment
+     * @param witBundleSource a {@link BundleSource} that provides the WIT authorities to validate the WIT-SVID
+     * @param replayCache     remembers the proofs that were already used. Use the same one for every request
+     * @return the WIT-SVID of the sender
+     * @throws WitSvidException           if the WIT-SVID or the proof is not valid, or the proof was already used
+     * @throws BundleNotFoundException    if there is no bundle for the trust domain of the WIT-SVID
+     * @throws AuthorityNotFoundException if the bundle does not have the authority that signed the WIT-SVID
+     */
+    public static WitSvid verify(String witToken, String proofToken, String audience,
+                                 BundleSource<WitBundle> witBundleSource, ProofReplayCache replayCache)
+            throws WitSvidException, BundleNotFoundException, AuthorityNotFoundException {
+        return verify(witToken, proofToken, audience, witBundleSource, replayCache, Clock.systemUTC());
     }
 
     // The clock is only used for the proof.
-    static WitSvid verify(
-            String witToken, String proofToken, String audience, BundleSource<WitBundle> witBundleSource, Clock clock)
+    static WitSvid verify(String witToken, String proofToken, String audience,
+                          BundleSource<WitBundle> witBundleSource, ProofReplayCache replayCache, Clock clock)
             throws WitSvidException, BundleNotFoundException, AuthorityNotFoundException {
         Objects.requireNonNull(proofToken, "proofToken must not be null");
+        Objects.requireNonNull(replayCache, "replayCache must not be null");
         requireAudience(audience);
 
         // Until the WIT-SVID is validated, its public key cannot be trusted.
@@ -158,7 +186,11 @@ public final class WorkloadProofToken {
         final SignedJWT proof = parseProof(proofToken);
         validateHeader(proof.getHeader(), witSvid);
         verifySignature(proof, witSvid);
-        validateClaims(parseClaims(proof), witSvid, audience, clock.instant());
+        final JWTClaimsSet claims = parseClaims(proof);
+        validateClaims(claims, witSvid, audience, clock.instant());
+
+        // This is the last check, so that only valid proofs are recorded.
+        rejectRepeatedProof(claims, witSvid, replayCache);
         return witSvid;
     }
 
@@ -249,6 +281,16 @@ public final class WorkloadProofToken {
             if (claims.getClaims().containsKey(claim)) {
                 throw new WitSvidException(String.format("Proof claim '%s' is not supported", claim));
             }
+        }
+    }
+
+    // The proof is accepted until its expiration plus the clock skew, so it must be remembered for the same time.
+    private static void rejectRepeatedProof(
+            final JWTClaimsSet claims, final WitSvid witSvid, final ProofReplayCache replayCache)
+            throws WitSvidException {
+        final Instant acceptedUntil = claims.getExpirationTime().toInstant().plus(CLOCK_SKEW);
+        if (!replayCache.addIfNew(witSvid.getSpiffeId(), claims.getJWTID(), acceptedUntil)) {
+            throw new WitSvidException("Proof was already used");
         }
     }
 
